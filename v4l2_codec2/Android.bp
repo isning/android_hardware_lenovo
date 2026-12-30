@@ -1,0 +1,43 @@
+//
+// SPDX-FileCopyrightText: 2021 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+soong_namespace {
+}
+
+package {
+    default_applicable_licenses: ["hardware_lenovo_v4l2_codec2_license"],
+}
+
+license {
+    name: "hardware_lenovo_v4l2_codec2_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-BSD",
+        "legacy_unencumbered",
+    ],
+    license_text: [
+        "NOTICE",
+    ],
+}
+
+cc_library_shared {
+    name: "libchrome_v4l2_stub",
+    stem: "libchrome",
+    vendor: true,
+    installable: false,
+    defaults: ["libchrome-defaults"],
+    srcs: ["libchrome_stub.c"],
+    shared_libs: ["libbase"],
+    export_shared_lib_headers: ["libbase"],
+    header_libs: ["libgtest_prod_headers"],
+    export_header_lib_headers: ["libgtest_prod_headers"],
+    generated_headers: [
+        "libmojo_jni_headers",
+        "libmojo_jni_registration_headers",
+    ],
+    export_generated_headers: [
+        "libmojo_jni_registration_headers",
+    ],
+}
