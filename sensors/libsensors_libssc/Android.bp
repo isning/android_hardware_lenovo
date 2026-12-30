@@ -1,0 +1,37 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_library_shared {
+    name: "libsensors_libssc_sm8250",
+    vendor: true,
+    srcs: [
+        "GlibWorker.cpp",
+        "SscBackend.cpp",
+        "SscSensor.cpp",
+    ],
+    header_libs: [
+        "//hardware/mainline/common:libsensors_mainline_headers",
+    ],
+    static_libs: [
+        "//hardware/mainline/common:libsensors_common",
+    ],
+    shared_libs: [
+        "android.hardware.sensors-V3-ndk",
+        "libbase",
+        "libgio-2.0",
+        "libglib-2.0",
+        "libgobject-2.0",
+        "liblog",
+        "libssc_mainline",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+        "-Wno-cast-function-type",
+        "-Wno-unused-parameter",
+    ],
+}
