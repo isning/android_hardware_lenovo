@@ -1,0 +1,12 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+service vendor.camera-provider-sm8250 /vendor/bin/hw/android.hardware.camera.provider-V3-sm8250-service
+    class hal
+    user cameraserver
+    group audio camera input drmrpc system graphics media
+    ioprio rt 4
+    capabilities SYS_NICE
+    task_profiles CameraServiceCapacity MaxPerformance

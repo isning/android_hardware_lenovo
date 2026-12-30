@@ -1,0 +1,46 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+python_library_host {
+    name: "libcamera_controls_lib_sm8250",
+    srcs: [
+        "controls.py",
+    ],
+}
+
+python_binary_host {
+    name: "libcamera_controls_script_host_sm8250",
+    srcs: [
+        "gen-controls.py",
+    ],
+    main: "gen-controls.py",
+    libs: [
+        "libcamera_controls_lib_sm8250",
+        "pyyaml",
+        "py-jinja",
+    ],
+}
+
+python_binary_host {
+    name: "libcamera_format_gen_host_sm8250",
+    srcs: [
+        "gen-formats.py",
+    ],
+    main: "gen-formats.py",
+    libs: [
+        "pyyaml",
+    ],
+}
+
+python_binary_host {
+    name: "libcamera_tracepoint_gen_host_sm8250",
+    srcs: [
+        "gen-tp-header.py",
+    ],
+    main: "gen-tp-header.py",
+    libs: [
+        "py-jinja",
+    ],
+}

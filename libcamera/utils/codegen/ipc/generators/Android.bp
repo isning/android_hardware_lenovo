@@ -1,0 +1,14 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+python_library_host {
+    name: "libcamera_mojom_libcamera_generator_sm8250",
+    srcs: [
+        "mojom_libcamera_generator.py",
+    ],
+    libs: [
+        "libcamera_mojom_lib_sm8250",
+    ],
+}
