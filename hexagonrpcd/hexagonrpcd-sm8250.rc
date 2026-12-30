@@ -1,0 +1,22 @@
+#
+# SPDX-FileCopyrightText: The LineageOS Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Disable ADSP rootpd FastRPC attach to legacy Android 11 /vendor/dsp/adsp blobs:
+# Mainline q6afe/q6adm/q6asm audio uses APR/GLINK (not FastRPC), and attaching
+# legacy FastRPC rootpd causes ADSP SFR watchdog crashes on S2IDLE resume.
+service vendor.hexagonrpcd-adsp-rootpd /vendor/bin/hexagonrpcd.sm8250 -f /dev/fastrpc-adsp -d adsp -R /vendor/etc/hexagonrpcd-root
+    class core
+    user system
+    group system
+    stdio_to_kmsg
+    disabled
+
+# Use dedicated sensor-only HexagonFS root (without /vendor/dsp/sdsp wigig_sensing.so) for SLPI
+service vendor.hexagonrpcd-sdsp /vendor/bin/hexagonrpcd.sm8250 -f /dev/fastrpc-sdsp -d sdsp -s -R /vendor/etc/hexagonrpcd-sns
+    class core
+    user system
+    group system
+    restart_period 1
+    stdio_to_kmsg
