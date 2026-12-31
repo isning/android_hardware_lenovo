@@ -1,0 +1,8 @@
+service vendor.dolby-effect-hal-v2 /vendor/bin/hw/vendor.dolby.audio.effect-service
+    class hal
+    user audioserver
+    group audio media
+    capabilities BLOCK_SUSPEND
+    rlimit rtprio 10 10
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh HighPerformance

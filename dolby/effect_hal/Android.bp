@@ -1,0 +1,81 @@
+//
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "vendor.dolby.audio.effect-service",
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "DolbyV2EffectService.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.audio.common-V3-ndk",
+        "android.hardware.audio.effect-V2-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.media.audio.common.types-V3-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libdl",
+        "liblog",
+    ],
+    header_libs: [
+        "libsystem_headers",
+    ],
+    cflags: [
+        "-DBACKEND_NDK",
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    init_rc: [
+        "vendor.dolby.audio.effect-service.rc",
+    ],
+    vintf_fragments: [
+        "vendor.dolby.audio.effect-service.xml",
+    ],
+}
+
+cc_binary {
+    name: "android.hardware.audio.effect.service-aidl.j716f",
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    defaults: [
+        "aidlaudioeffectservice_defaults",
+        "latest_android_hardware_audio_common_ndk_shared",
+    ],
+    srcs: [
+        "FederatedEffectService.cpp",
+    ],
+    shared_libs: [
+        "libdl",
+        "libeffectconfig",
+        "libmedia_helper",
+    ],
+    cflags: [
+        "-DBACKEND_NDK",
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    init_rc: [
+        "android.hardware.audio.effect.service-aidl.j716f.rc",
+    ],
+    vintf_fragments: [
+        "android.hardware.audio.effect.service-aidl.j716f.xml",
+    ],
+    overrides: [
+        "android.hardware.audio.effect.service-aidl.legacy",
+    ],
+}
+
+prebuilt_etc {
+    name: "audio_effects_config.j716f.xml",
+    src: "audio_effects_config.xml",
+    filename: "audio_effects_config.xml",
+    vendor: true,
+}
