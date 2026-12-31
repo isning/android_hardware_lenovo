@@ -436,8 +436,9 @@ void SwIspConverter::processJob(FrameBuffer *input,
 			lastSharpnessSeq_.fetch_add(1u, std::memory_order_release);
 		}
 
-		/* Subsampled Gray-World AWB & luminance metering over active crop */
-		uint64_t sumR = 0, sumG = 0, sumB = 0, countBlocks = 0;
+		/* Subsampled Gray-World AWB (excluding clipped highlights) & AE metering */
+		uint64_t sumG = 0, countBlocks = 0;
+		uint64_t awbR = 0, awbG = 0, awbB = 0, awbBlocks = 0;
 		const unsigned int meterStep = std::max(2u, ((cropW > 1024u) ? 8u : 4u));
 		for (unsigned int y = cropY; y + 1u < cropY + cropH; y += meterStep) {
 			const uint16_t *r0 = &raw10_[static_cast<size_t>(y) * srcW];
@@ -455,22 +456,28 @@ void SwIspConverter::processJob(FrameBuffer *input,
 				case BayerOrder::RGGB:
 					r = c00; g = (c01 + c10) >> 1; b = c11; break;
 				}
-				sumR += r;
 				sumG += g;
-				sumB += b;
 				++countBlocks;
+				if (g >= 8u && r < 920u && g < 920u && b < 920u) {
+					awbR += r;
+					awbG += g;
+					awbB += b;
+					++awbBlocks;
+				}
 			}
 		}
 
 		float avgG = countBlocks ? static_cast<float>(sumG) / static_cast<float>(countBlocks) : 128.0f;
-		float avgR = countBlocks ? static_cast<float>(sumR) / static_cast<float>(countBlocks) : 128.0f;
-		float avgB = countBlocks ? static_cast<float>(sumB) / static_cast<float>(countBlocks) : 128.0f;
-
-		if (avgG > 4.0f) {
-			float targetRGain = std::clamp(avgG / std::max(avgR, 1.0f), 0.6f, 2.8f);
-			float targetBGain = std::clamp(avgG / std::max(avgB, 1.0f), 0.6f, 2.8f);
-			rGain_ = 0.8f * rGain_ + 0.2f * targetRGain;
-			bGain_ = 0.8f * bGain_ + 0.2f * targetBGain;
+		if (awbBlocks >= 16) {
+			float midG = static_cast<float>(awbG) / static_cast<float>(awbBlocks);
+			float midR = static_cast<float>(awbR) / static_cast<float>(awbBlocks);
+			float midB = static_cast<float>(awbB) / static_cast<float>(awbBlocks);
+			if (midG > 6.0f) {
+				float targetRGain = std::clamp(midG / std::max(midR, 1.0f), 0.65f, 2.75f);
+				float targetBGain = std::clamp(midG / std::max(midB, 1.0f), 0.65f, 2.75f);
+				rGain_ = 0.82f * rGain_ + 0.18f * targetRGain;
+				bGain_ = 0.82f * bGain_ + 0.18f * targetBGain;
+			}
 		}
 
 		/* Report pre-digital-gain linear brightness mapped to [0..255] for sensor AE */
@@ -484,16 +491,39 @@ void SwIspConverter::processJob(FrameBuffer *input,
 		if (srgbMeanLuma < 85 && srgbMeanLuma > 1)
 			digitalGain = std::clamp(105.0f / static_cast<float>(srgbMeanLuma), 1.0f, 2.5f);
 
-		const float invRange = 1.0f / 959.0f;
+		/* Build IEC 61966-2-1 sRGB OETF LUT over linear [0..1023] */
+		const float inv1023 = 1.0f / 1023.0f;
 		for (int i = 0; i < 1024; ++i) {
-			float base = static_cast<float>(i) * invRange * digitalGain;
-			float rf = std::clamp(base * rGain_, 0.0f, 1.0f);
-			float gf = std::clamp(base, 0.0f, 1.0f);
-			float bf = std::clamp(base * bGain_, 0.0f, 1.0f);
-			lutR_[i] = static_cast<uint8_t>(std::pow(rf, 1.0f / 2.2f) * 255.0f + 0.5f);
-			lutG_[i] = static_cast<uint8_t>(std::pow(gf, 1.0f / 2.2f) * 255.0f + 0.5f);
-			lutB_[i] = static_cast<uint8_t>(std::pow(bf, 1.0f / 2.2f) * 255.0f + 0.5f);
+			float lin = static_cast<float>(i) * inv1023;
+			float enc = (lin <= 0.0031308f)
+					    ? (12.92f * lin)
+					    : (1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f);
+			lutG_[i] = static_cast<uint8_t>(std::clamp(enc * 255.0f + 0.5f, 0.0f, 255.0f));
 		}
+
+		const float scaleTo1023 = (1023.0f / 959.0f) * digitalGain;
+		const int32_t rGainQ10 = static_cast<int32_t>(std::lround(rGain_ * scaleTo1023 * 1024.0f));
+		const int32_t gGainQ10 = static_cast<int32_t>(std::lround(scaleTo1023 * 1024.0f));
+		const int32_t bGainQ10 = static_cast<int32_t>(std::lround(bGain_ * scaleTo1023 * 1024.0f));
+
+		/*
+		 * Neutral-preserving 3x3 linear sRGB CCM in Q8 (each row sums to 256):
+		 *   [ 1.359  -0.258  -0.102 ]
+		 *   [-0.160   1.301  -0.141 ]
+		 *   [-0.059  -0.262   1.320 ]
+		 */
+		auto wbCcmSrgb = [&](uint32_t r10, uint32_t g10, uint32_t b10,
+				     uint8_t &r8, uint8_t &g8, uint8_t &b8) {
+			int32_t rw = std::clamp<int32_t>((static_cast<int32_t>(r10) * rGainQ10) >> 10, 0, 1023);
+			int32_t gw = std::clamp<int32_t>((static_cast<int32_t>(g10) * gGainQ10) >> 10, 0, 1023);
+			int32_t bw = std::clamp<int32_t>((static_cast<int32_t>(b10) * bGainQ10) >> 10, 0, 1023);
+			int32_t rc = std::clamp<int32_t>((348 * rw - 66 * gw - 26 * bw + 128) >> 8, 0, 1023);
+			int32_t gc = std::clamp<int32_t>((-41 * rw + 333 * gw - 36 * bw + 128) >> 8, 0, 1023);
+			int32_t bc = std::clamp<int32_t>((-15 * rw - 67 * gw + 338 * bw + 128) >> 8, 0, 1023);
+			r8 = lutG_[rc];
+			g8 = lutG_[gc];
+			b8 = lutG_[bc];
+		};
 
 		const bool useHalfBin = (maxOutW <= (cropW / 2u) && maxOutH <= (cropH / 2u) &&
 					 (cropW / 2u) >= 320u && (cropH / 2u) >= 240u);
@@ -527,7 +557,8 @@ void SwIspConverter::processJob(FrameBuffer *input,
 					case BayerOrder::RGGB:
 						r10 = c00; g10 = (c01 + c10) >> 1; b10 = c11; break;
 					}
-					uint8_t r8 = lutR_[r10], g8 = lutG_[g10], b8 = lutB_[b10];
+					uint8_t r8, g8, b8;
+					wbCcmSrgb(r10, g10, b10, r8, g8, b8);
 					if (chromaRow && ((bx & 1u) == 0u)) {
 						uint8_t y8, u8, v8;
 						rgbToYuvBT601(r8, g8, b8, y8, u8, v8);
@@ -603,9 +634,8 @@ void SwIspConverter::processJob(FrameBuffer *input,
 							r10 = vAvg;
 						}
 					}
-					uint8_t r8 = lutR_[r10 & 1023u];
-					uint8_t g8 = lutG_[g10 & 1023u];
-					uint8_t b8 = lutB_[b10 & 1023u];
+					uint8_t r8, g8, b8;
+					wbCcmSrgb(r10 & 1023u, g10 & 1023u, b10 & 1023u, r8, g8, b8);
 					if (chromaRow && ((x & 1u) == 0u)) {
 						uint8_t y8, u8, v8;
 						rgbToYuvBT601(r8, g8, b8, y8, u8, v8);
