@@ -165,6 +165,21 @@ class MsmDpuCommitSink : public AtomicCommitSink {
   }
 
   void AdjustInternalCommitArg(AtomicCommitArgs &arg) const {
+    /*
+     * Internal RM69380 command-mode OLED keeps GRAM self-refreshing across
+     * runtime 90 Hz <-> 60 Hz DDIC Page 0x40 timing switches without blanking,
+     * while DRM atomic check requires DRM_MODE_ATOMIC_ALLOW_MODESET whenever
+     * mode clock changes. Clear arg.seamless on same-resolution internal mode
+     * commits so HwcDisplay groups 90 Hz and 60 Hz into one seamless config
+     * group and commits runtime refresh-rate transitions cleanly.
+     */
+    if (arg.seamless && arg.display_mode.has_value()) {
+      const auto &raw = arg.display_mode->GetRawMode();
+      if (raw.hdisplay == 2560 && raw.vdisplay == 1600) {
+        arg.seamless = false;
+      }
+    }
+
     if (!arg.colorspace.has_value()) {
       return;
     }
