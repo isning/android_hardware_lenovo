@@ -319,7 +319,9 @@ public:
 	};
 	AfSweepStage afSweepStage_ = AfSweepStage::Idle;
 	bool afSweepLockOnDone_ = false;
-	bool afWaitSettleFrame_ = false;
+	bool afFullRange_ = true;
+	bool afWindowDirty_ = false;
+	unsigned int afSettleFrames_ = 0;
 	uint32_t lastSeenSharpSeq_ = 0;
 	std::vector<int32_t> afSweepCandidates_;
 	size_t afSweepIndex_ = 0;
@@ -1013,8 +1015,8 @@ void SimpleCameraData::initZoomAndAfControls()
 			vcmMax_ = 1023;
 		}
 		int32_t span = vcmMax_ - vcmMin_;
-		vcmInf_ = vcmMin_ + (span * 6) / 100;
-		vcmMacro_ = vcmMin_ + (span * 86) / 100;
+		vcmInf_ = vcmMin_;
+		vcmMacro_ = vcmMin_ + (span * 92) / 100;
 		vcmPos_ = vcmMin_ + (span * 22) / 100;
 		afBestPos_ = vcmPos_;
 		afMode_ = 4; /* ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE */
@@ -1076,6 +1078,9 @@ void SimpleCameraData::setLensPosition(int32_t pos)
 		vcmPos_ = clamped;
 		lensState_ = 1; /* ANDROID_LENS_STATE_MOVING */
 		lensMovingFrames_ = 2;
+		afSettleFrames_ = 2;
+	} else {
+		afSettleFrames_ = 0;
 	}
 
 	float span = static_cast<float>(std::max(1, vcmMacro_ - vcmInf_));
@@ -1098,7 +1103,9 @@ void SimpleCameraData::resetZoomAndAfForSession(const Size &captureSize)
 	afSweepCandidates_.clear();
 	afSweepIndex_ = 0;
 	afSweepLockOnDone_ = false;
-	afWaitSettleFrame_ = false;
+	afFullRange_ = true;
+	afWindowDirty_ = false;
+	afSettleFrames_ = 0;
 	afDriftFrames_ = 0;
 	afCooldownFrames_ = 0;
 	lensState_ = 0;
@@ -1137,11 +1144,12 @@ void SimpleCameraData::startAfSweep(bool activeTrigger, bool fullRange)
 	afBestSharpness_ = 0;
 	afBestPos_ = vcmPos_;
 	afSweepLockOnDone_ = activeTrigger;
+	afFullRange_ = fullRange;
+	afWindowDirty_ = false;
 	afState_ = activeTrigger ? 3 /* ACTIVE_SCAN */ : 1 /* PASSIVE_SCAN */;
 	lensState_ = 1; /* MOVING */
 
 	setLensPosition(afSweepCandidates_[0]);
-	afWaitSettleFrame_ = true;
 }
 
 void SimpleCameraData::applyRequestControls(Request *request)
@@ -1175,7 +1183,6 @@ void SimpleCameraData::applyRequestControls(Request *request)
 	if (!hasAf_)
 		return;
 
-	bool afWindowChangedToCustom = false;
 	if (ctrls.contains(controls::AF_WINDOWS)) {
 		const auto &winsOpt = ctrls.get(controls::AfWindows);
 		if (winsOpt && !winsOpt->empty()) {
@@ -1195,32 +1202,61 @@ void SimpleCameraData::applyRequestControls(Request *request)
 				nextWin = Rectangle(rx, ry, rw, rh);
 			}
 			if (nextWin != activeAfWindow_) {
+				bool hadCustom = activeAfWindow_.width > 0 && activeAfWindow_.height > 0;
 				activeAfWindow_ = nextWin;
 				if (swIsp_)
 					swIsp_->setAfWindow(scaleActiveToCapture(activeAfWindow_));
 				if (activeAfWindow_.width > 0 && activeAfWindow_.height > 0)
-					afWindowChangedToCustom = true;
+					afWindowDirty_ = true;
+				else if (hadCustom)
+					afCooldownFrames_ = 0;
 			}
 		}
 	}
+
+	const int32_t trig = ctrls.contains(controls::AF_TRIGGER)
+			   ? ctrls.get(controls::AfTrigger).value_or(0)
+			   : 0;
 
 	if (ctrls.contains(controls::AF_MODE)) {
 		int32_t newMode = ctrls.get(controls::AfMode).value_or(afMode_);
 		if (newMode != afMode_) {
 			afMode_ = newMode;
-			afSweepStage_ = AfSweepStage::Idle;
-			afSweepLockOnDone_ = false;
 			if (afMode_ == 0) {
 				/* ANDROID_CONTROL_AF_MODE_OFF (manual focus) */
+				afSweepStage_ = AfSweepStage::Idle;
+				afSweepLockOnDone_ = false;
 				afState_ = 0; /* INACTIVE */
 				lensState_ = 0;
 			} else if (afMode_ == 3 || afMode_ == 4) {
 				/* CONTINUOUS_VIDEO / CONTINUOUS_PICTURE */
-				startAfSweep(false, true);
+				afSweepLockOnDone_ = false;
+				if (afSweepStage_ != AfSweepStage::Idle) {
+					afState_ = 1; /* PASSIVE_SCAN */
+				} else if (afBaselineSharpness_ > 0 && !afWindowDirty_) {
+					afState_ = 2; /* PASSIVE_FOCUSED */
+					lensState_ = 0;
+					afDriftFrames_ = 0;
+					afCooldownFrames_ = 0;
+				} else {
+					startAfSweep(false, true);
+				}
 			} else {
-				/* AUTO / MACRO */
-				afState_ = 0; /* INACTIVE */
-				lensState_ = 0;
+				/*
+				 * AUTO / MACRO: preserve an already-triggered active sweep or
+				 * completed focus lock when Camera2/CameraX pipelines the
+				 * repeating AF_MODE switch right after AF_TRIGGER_START.
+				 */
+				if (trig != 2 && afSweepStage_ != AfSweepStage::Idle && afSweepLockOnDone_) {
+					afState_ = 3; /* ACTIVE_SCAN */
+				} else if (trig != 2 && afState_ == 4 && !afWindowDirty_) {
+					lensState_ = 0;
+				} else {
+					afSweepStage_ = AfSweepStage::Idle;
+					afSweepLockOnDone_ = false;
+					afState_ = 0; /* INACTIVE */
+					lensState_ = 0;
+				}
 			}
 		}
 	}
@@ -1235,32 +1271,35 @@ void SimpleCameraData::applyRequestControls(Request *request)
 		focusDistanceDiopters_ = diopters;
 	}
 
-	if (ctrls.contains(controls::AF_TRIGGER)) {
-		int32_t trig = ctrls.get(controls::AfTrigger).value_or(0);
-		if (trig == 1 /* ANDROID_CONTROL_AF_TRIGGER_START */) {
-			if (afMode_ == 1 || afMode_ == 2) {
-				startAfSweep(true, true);
-			} else if (afMode_ == 3 || afMode_ == 4) {
-				if (afWindowChangedToCustom) {
-					startAfSweep(true, true);
-				} else if (afSweepStage_ != AfSweepStage::Idle) {
-					afSweepLockOnDone_ = true;
-				} else {
-					afState_ = 4; /* FOCUSED_LOCKED */
-					lensState_ = 0;
-				}
-			}
-		} else if (trig == 2 /* ANDROID_CONTROL_AF_TRIGGER_CANCEL */) {
-			afSweepStage_ = AfSweepStage::Idle;
-			afSweepLockOnDone_ = false;
-			lensState_ = 0;
-			if (afMode_ == 3 || afMode_ == 4) {
-				afState_ = (afBaselineSharpness_ > 0) ? 2 /* PASSIVE_FOCUSED */ : 0;
+	if (trig == 1 /* ANDROID_CONTROL_AF_TRIGGER_START */) {
+		if (afMode_ == 1 || afMode_ == 2) {
+			if (afSweepStage_ != AfSweepStage::Idle && !afWindowDirty_) {
+				afSweepLockOnDone_ = true;
+				afState_ = 3; /* ACTIVE_SCAN */
 			} else {
-				afState_ = 0; /* INACTIVE */
+				startAfSweep(true, true);
+			}
+		} else if (afMode_ == 3 || afMode_ == 4) {
+			if (afWindowDirty_ || afBaselineSharpness_ == 0) {
+				startAfSweep(true, true);
+			} else if (afSweepStage_ != AfSweepStage::Idle) {
+				afSweepLockOnDone_ = true;
+				afState_ = 3; /* ACTIVE_SCAN */
+			} else {
+				afState_ = 4; /* FOCUSED_LOCKED */
+				lensState_ = 0;
 			}
 		}
-	} else if (afWindowChangedToCustom && (afMode_ == 3 || afMode_ == 4) && afState_ != 4) {
+	} else if (trig == 2 /* ANDROID_CONTROL_AF_TRIGGER_CANCEL */) {
+		afSweepStage_ = AfSweepStage::Idle;
+		afSweepLockOnDone_ = false;
+		lensState_ = 0;
+		if (afMode_ == 3 || afMode_ == 4) {
+			afState_ = (afBaselineSharpness_ > 0) ? 2 /* PASSIVE_FOCUSED */ : 0;
+		} else {
+			afState_ = 0; /* INACTIVE */
+		}
+	} else if (afWindowDirty_ && (afMode_ == 3 || afMode_ == 4) && afState_ != 4) {
 		startAfSweep(false, true);
 	}
 }
@@ -1291,8 +1330,8 @@ void SimpleCameraData::updateAutoFocus()
 
 	if (afSweepStage_ != AfSweepStage::Idle) {
 		lensState_ = 1;
-		if (afWaitSettleFrame_) {
-			afWaitSettleFrame_ = false;
+		if (afSettleFrames_ > 0) {
+			--afSettleFrames_;
 			return;
 		}
 
@@ -1313,12 +1352,33 @@ void SimpleCameraData::updateAutoFocus()
 		if (!earlyStop && afSweepIndex_ + 1 < afSweepCandidates_.size()) {
 			++afSweepIndex_;
 			setLensPosition(afSweepCandidates_[afSweepIndex_]);
-			afWaitSettleFrame_ = true;
 			return;
 		}
 
 		if (afSweepStage_ == AfSweepStage::Coarse) {
 			const int32_t span = std::max(128, vcmMacro_ - vcmInf_);
+			const int32_t coarseStep = std::max(40, span / 10);
+			if (!afFullRange_ && !earlyStop && !afSweepCandidates_.empty()) {
+				if (afBestPos_ == afSweepCandidates_.front() && afBestPos_ > vcmInf_) {
+					for (int32_t p = afBestPos_ - coarseStep; p > vcmInf_; p -= coarseStep)
+						afSweepCandidates_.push_back(p);
+					afSweepCandidates_.push_back(vcmInf_);
+					afFullRange_ = true;
+					++afSweepIndex_;
+					setLensPosition(afSweepCandidates_[afSweepIndex_]);
+					return;
+				}
+				if (afBestPos_ == afSweepCandidates_.back() && afBestPos_ < vcmMacro_) {
+					for (int32_t p = afBestPos_ + coarseStep; p < vcmMacro_; p += coarseStep)
+						afSweepCandidates_.push_back(p);
+					afSweepCandidates_.push_back(vcmMacro_);
+					afFullRange_ = true;
+					++afSweepIndex_;
+					setLensPosition(afSweepCandidates_[afSweepIndex_]);
+					return;
+				}
+			}
+
 			const int32_t fineStep = std::max(14, span / 32);
 			int32_t center = afBestPos_;
 			afSweepCandidates_.clear();
@@ -1334,7 +1394,6 @@ void SimpleCameraData::updateAutoFocus()
 				afSweepStage_ = AfSweepStage::Fine;
 				afSweepIndex_ = 0;
 				setLensPosition(afSweepCandidates_[0]);
-				afWaitSettleFrame_ = true;
 				return;
 			}
 		}
@@ -1342,10 +1401,15 @@ void SimpleCameraData::updateAutoFocus()
 		/* Sweep completed: move lens to peak contrast position */
 		afSweepStage_ = AfSweepStage::Idle;
 		setLensPosition(afBestPos_);
+		afSettleFrames_ = 0;
+		LOG(SimplePipeline, Debug)
+			<< "AF converged at VCM " << afBestPos_
+			<< " (sharpness=" << afBestSharpness_
+			<< ", active=" << afSweepLockOnDone_ << ")";
 		afBaselineSharpness_ = std::max(1u, afBestSharpness_);
 		afBaselineLuma_ = luma;
 		afDriftFrames_ = 0;
-		afCooldownFrames_ = 12;
+		afCooldownFrames_ = 15;
 		lensState_ = 0;
 		lensMovingFrames_ = 0;
 		afState_ = afSweepLockOnDone_ ? 4 /* FOCUSED_LOCKED */ : 2 /* PASSIVE_FOCUSED */;
