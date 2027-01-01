@@ -2143,7 +2143,8 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
         const size_t yStrideAbs = static_cast<size_t>(yStride);
         switch (pixFmt) {
         case V4L2_PIX_FMT_NV12:
-            // The stride of UV is the same as Y in NV12. The height is half of Y plane.
+        case V4L2_PIX_FMT_P010:
+            // The stride of UV is the same as Y in NV12/P010. The height is half of Y plane.
             planes.push_back(VideoFramePlane{yStride, yStrideAbs * pixMp.height,
                                              yStrideAbs * pixMp.height / 2});
             ALOG_ASSERT(2u == planes.size());

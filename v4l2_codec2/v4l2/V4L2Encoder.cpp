@@ -23,6 +23,7 @@
 
 #include <v4l2_codec2/common/EncodeHelpers.h>
 #include <v4l2_codec2/common/Fourcc.h>
+#include <v4l2_codec2/common/VideoPixelFormat.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
 #include <v4l2_codec2/v4l2/V4L2Device.h>
 
@@ -507,9 +508,15 @@ bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t st
         return false;
     }
 
-    // Calculate the input coded size from the format.
-    // TODO(dstaessens): How is this different from mInputLayout->coded_size()?
-    mInputCodedSize = V4L2Device::allocatedSizeFromV4L2Format(*format);
+    // Derive the coded input geometry from the negotiated first-plane stride (bytesperline)
+    // and V4L2 coded height (pix_mp.height), rather than reverse-dividing page-aligned sizeimage.
+    const int horizBpp = planeHorizontalBitsPerPixel(mInputLayout->mFormat, 0);
+    const int codedWidth =
+            (!mInputLayout->mPlanes.empty() && horizBpp > 0 &&
+             (mInputLayout->mPlanes[0].mStride * 8) % horizBpp == 0)
+                    ? static_cast<int>((mInputLayout->mPlanes[0].mStride * 8) / horizBpp)
+                    : mInputLayout->mCodedSize.width;
+    mInputCodedSize.set(codedWidth, mInputLayout->mCodedSize.height);
 
     // Configuring the input format might cause the output buffer size to change.
     auto outputFormat = mOutputQueue->getFormat();
