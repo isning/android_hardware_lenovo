@@ -1,0 +1,24 @@
+//
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "android.hardware.power.stats-service.lenovo",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.power.stats-service.lenovo.rc"],
+    vintf_fragments: ["android.hardware.power.stats-service.lenovo.xml"],
+    vendor: true,
+    srcs: ["PowerStatsService.cpp"],
+    shared_libs: [
+        "android.hardware.power.stats-V2-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
