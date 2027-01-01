@@ -15,6 +15,10 @@ cc_binary {
         "MsmDpuBackend.cpp",
     ],
 
+    shared_libs: [
+        "libcutils",
+    ],
+
     relative_install_path: "hw",
     vendor: true,
 

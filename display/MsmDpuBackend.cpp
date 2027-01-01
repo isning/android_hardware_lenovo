@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cutils/properties.h>
 #include <math/mat3.h>
+#include <algorithm>
+#include <cstdio>
 #include <ui/ColorSpace.h>
 
 #include <memory>
@@ -117,6 +120,47 @@ std::shared_ptr<const HalColorTransformMatrix> NormalizeToSrgbLinearCtm(
   return std::make_shared<const HalColorTransformMatrix>(out);
 }
 
+
+std::shared_ptr<const HalColorTransformMatrix> GetLiveDisplayCtmPtr() {
+  char rgb_buf[PROPERTY_VALUE_MAX] = {};
+  char read_buf[PROPERTY_VALUE_MAX] = {};
+  property_get("persist.vendor.livedisplay.rgb", rgb_buf, "32768 32768 32768");
+  property_get("persist.vendor.livedisplay.reading", read_buf, "0");
+
+  int r = 32768, g = 32768, b = 32768;
+  std::sscanf(rgb_buf, "%d %d %d", &r, &g, &b);
+  r = std::clamp(r, 3276, 32768);
+  g = std::clamp(g, 3276, 32768);
+  b = std::clamp(b, 3276, 32768);
+  const bool reading = (read_buf[0] == '1' || read_buf[0] == 't');
+
+  if (r == 32768 && g == 32768 && b == 32768 && !reading) {
+    return nullptr;
+  }
+
+  const auto &srgb_eotf = android::ColorSpace::sRGB().getEOTF();
+  const float lr = srgb_eotf(static_cast<float>(r) / 32768.0f);
+  const float lg = srgb_eotf(static_cast<float>(g) / 32768.0f);
+  const float lb = srgb_eotf(static_cast<float>(b) / 32768.0f);
+
+  // Column-major android::mat3: m[col][row]
+  android::mat3 m(1.0f);
+  if (reading) {
+    // CIE BT.709 linear-light luminance grayscale matrix
+    constexpr float kWr = 0.2126f;
+    constexpr float kWg = 0.7152f;
+    constexpr float kWb = 0.0722f;
+    m[0][0] = kWr * lr; m[0][1] = kWr * lg; m[0][2] = kWr * lb;
+    m[1][0] = kWg * lr; m[1][1] = kWg * lg; m[1][2] = kWg * lb;
+    m[2][0] = kWb * lr; m[2][1] = kWb * lg; m[2][2] = kWb * lb;
+  } else {
+    m[0][0] = lr;
+    m[1][1] = lg;
+    m[2][2] = lb;
+  }
+  return Mat3ToHalCtmPtr(m);
+}
+
 class MsmDpuDisplayCapabilities : public BackendDisplayCapabilities {
  public:
   std::optional<std::vector<ColorMode>> GetColorModeOverrides() const override {
@@ -217,6 +261,10 @@ class MsmDpuCommitSink : public AtomicCommitSink {
       // In sRGB composition, SkiaRenderEngine applies colorTransform in sRGB
       // first, followed by sRGB -> Display P3 panel gamut mapping.
       arg.color_matrix = ColorUtil::Multiply(gamut_ctm, norm_ctm);
+    }
+
+    if (auto ld_ctm = GetLiveDisplayCtmPtr()) {
+      arg.color_matrix = ColorUtil::Multiply(ld_ctm, arg.color_matrix);
     }
 
     // Match arg.colorspace to layer_cs so DrmAtomicStateManager::SetCtmIfNeeded
