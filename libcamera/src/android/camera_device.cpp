@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -684,9 +685,45 @@ int CameraDevice::open(const hw_module_t *hardwareModule)
 	return 0;
 }
 
+
+namespace {
+void writeSysfsStr(const char *path, const char *val)
+{
+	int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)::write(fd, val, ::strlen(val));
+		::close(fd);
+	}
+}
+
+void setRearFlashSysfs(uint8_t flashMode, bool forceStrobe)
+{
+	constexpr const char *kTorchBrightness = "/sys/class/leds/white:flash/brightness";
+	constexpr const char *kFlashStrobe = "/sys/class/leds/white:flash/flash_strobe";
+	if (::access(kTorchBrightness, W_OK) != 0)
+		return;
+
+	if (flashMode == ANDROID_FLASH_MODE_TORCH) {
+		writeSysfsStr(kTorchBrightness, "153");
+	} else if (flashMode == ANDROID_FLASH_MODE_SINGLE || forceStrobe) {
+		if (::access(kFlashStrobe, W_OK) == 0)
+			writeSysfsStr(kFlashStrobe, "1");
+		else
+			writeSysfsStr(kTorchBrightness, "255");
+	} else {
+		writeSysfsStr(kTorchBrightness, "0");
+	}
+}
+} /* namespace */
+
 void CameraDevice::close()
 {
 	flushAndStop();
+	if (facing_ == CAMERA_FACING_BACK && sessionFlashActive_) {
+		setRearFlashSysfs(ANDROID_FLASH_MODE_OFF, false);
+		sessionFlashActive_ = false;
+		flashMode_ = ANDROID_FLASH_MODE_OFF;
+	}
 
 	camera_->release();
 	opened_ = false;
@@ -1030,6 +1067,24 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	};
 
 	camera_metadata_ro_entry_t entry;
+	if (facing_ == CAMERA_FACING_BACK) {
+		uint8_t reqFlash = flashMode_;
+		if (settings.getEntry(ANDROID_FLASH_MODE, &entry) && entry.count >= 1)
+			reqFlash = entry.data.u8[0];
+		uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
+		if (settings.getEntry(ANDROID_CONTROL_AE_MODE, &entry) && entry.count >= 1)
+			aeMode = entry.data.u8[0];
+		uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
+		if (settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry) && entry.count >= 1)
+			intent = entry.data.u8[0];
+		bool forceStrobe = (aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH &&
+				    intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+		if (reqFlash != flashMode_ || forceStrobe) {
+			setRearFlashSysfs(reqFlash, forceStrobe);
+			flashMode_ = reqFlash;
+			sessionFlashActive_ = (reqFlash != ANDROID_FLASH_MODE_OFF) || forceStrobe;
+		}
+	}
 	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
 		const int32_t *data = entry.data.i32;
 		Rectangle cropRegion{ data[0], data[1],
@@ -2484,11 +2539,21 @@ CameraDevice::getFinalResultMetadata(
 	value = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, value);
 
-	value = ANDROID_FLASH_MODE_OFF;
-	resultMetadata->addEntry(ANDROID_FLASH_MODE, value);
-
-	value = ANDROID_FLASH_STATE_UNAVAILABLE;
-	resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
+	if (facing_ == CAMERA_FACING_BACK) {
+		uint8_t repFlash = flashMode_;
+		if (settings.getEntry(ANDROID_FLASH_MODE, &entry) && entry.count >= 1)
+			repFlash = entry.data.u8[0];
+		resultMetadata->addEntry(ANDROID_FLASH_MODE, repFlash);
+		value = (repFlash == ANDROID_FLASH_MODE_TORCH || repFlash == ANDROID_FLASH_MODE_SINGLE)
+		      ? ANDROID_FLASH_STATE_FIRED
+		      : ANDROID_FLASH_STATE_READY;
+		resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
+	} else {
+		value = ANDROID_FLASH_MODE_OFF;
+		resultMetadata->addEntry(ANDROID_FLASH_MODE, value);
+		value = ANDROID_FLASH_STATE_UNAVAILABLE;
+		resultMetadata->addEntry(ANDROID_FLASH_STATE, value);
+	}
 
 	if (settings.getEntry(ANDROID_LENS_APERTURE, &entry))
 		resultMetadata->addEntry(ANDROID_LENS_APERTURE, entry.data.f, 1);

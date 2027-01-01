@@ -771,6 +771,8 @@ int CameraCapabilities::initializeStaticMetadata()
 		ANDROID_CONTROL_MAX_REGIONS,
 		ANDROID_CONTROL_SCENE_MODE_OVERRIDES,
 		ANDROID_FLASH_INFO_AVAILABLE,
+		ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL,
+		ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL,
 		ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL,
 		ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES,
 		ANDROID_JPEG_MAX_SIZE,
@@ -957,6 +959,10 @@ int CameraCapabilities::initializeStaticMetadata()
 		ANDROID_CONTROL_AE_MODE_OFF,
 		ANDROID_CONTROL_AE_MODE_ON,
 	};
+	if (facing_ == CAMERA_FACING_BACK) {
+		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH);
+		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES,
 				  aeAvailableModes);
 
@@ -1364,10 +1370,20 @@ int CameraCapabilities::initializeStaticMetadata()
 		    ControlRange::Def,
 		    ANDROID_SYNC_MAX_LATENCY_PER_FRAME_CONTROL);
 
-	/* Flash static metadata. */
-	char flashAvailable = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+	/* Flash static metadata (PM8150L dual-channel rear flash shared by back cameras). */
+	char flashAvailable = (facing_ == CAMERA_FACING_BACK)
+			    ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
+			    : ANDROID_FLASH_INFO_AVAILABLE_FALSE;
 	staticMetadata_->addEntry(ANDROID_FLASH_INFO_AVAILABLE,
 				  flashAvailable);
+	if (facing_ == CAMERA_FACING_BACK) {
+		int32_t flashStrengthMax = 5;
+		int32_t flashStrengthDefault = 3;
+		staticMetadata_->addEntry(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL,
+					  flashStrengthMax);
+		staticMetadata_->addEntry(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL,
+					  flashStrengthDefault);
+	}
 
 	/* Lens static metadata. */
 	std::vector<float> lensApertures = {

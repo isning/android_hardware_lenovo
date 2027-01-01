@@ -175,4 +175,6 @@ private:
 	CameraMetadata sessionSettings_;
 
 	bool opened_;
+	uint8_t flashMode_ = 0;
+	bool sessionFlashActive_ = false;
 };

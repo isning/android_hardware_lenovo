@@ -47,6 +47,8 @@
 #include <hardware/camera_common.h>
 #include <hardware/gralloc.h>
 #include <hardware/hardware.h>
+#include <android-base/file.h>
+#include <android-base/strings.h>
 #include <log/log.h>
 #include <system/camera_metadata.h>
 
@@ -55,6 +57,7 @@ namespace {
 using aidl::android::hardware::camera::common::CameraDeviceStatus;
 using aidl::android::hardware::camera::common::CameraResourceCost;
 using aidl::android::hardware::camera::common::Status;
+using aidl::android::hardware::camera::common::TorchModeStatus;
 using aidl::android::hardware::camera::common::VendorTagSection;
 using aidl::android::hardware::camera::device::BnCameraDevice;
 using aidl::android::hardware::camera::device::BnCameraDeviceSession;
@@ -269,18 +272,193 @@ private:
     std::map<const buffer_handle_t*, std::pair<int32_t, int64_t>> mPtrToBufferKey;
 };
 
+
+class TorchController {
+public:
+    static constexpr int32_t kMaxLevel = 5;
+    static constexpr int32_t kDefaultLevel = 3;
+
+    void registerBackCamera(int cameraId) {
+        std::lock_guard<std::mutex> l(mMutex);
+        mBackCameraIds.insert(cameraId);
+    }
+
+    bool isBackCamera(int cameraId) const {
+        std::lock_guard<std::mutex> l(mMutex);
+        return mBackCameraIds.count(cameraId) > 0;
+    }
+
+    void setProviderCallback(const std::shared_ptr<ICameraProviderCallback>& cb) {
+        std::vector<int> ids;
+        TorchModeStatus st = TorchModeStatus::NOT_AVAILABLE;
+        bool hasSysfs = hasTorchNode();
+        {
+            std::lock_guard<std::mutex> l(mMutex);
+            mCallback = cb;
+            if (!hasSysfs || !cb) return;
+            ids.assign(mBackCameraIds.begin(), mBackCameraIds.end());
+            if (!mOpenBackCameras.empty()) {
+                st = TorchModeStatus::NOT_AVAILABLE;
+            } else {
+                st = mTorchEnabled ? TorchModeStatus::AVAILABLE_ON : TorchModeStatus::AVAILABLE_OFF;
+            }
+        }
+        for (int id : ids) {
+            cb->torchModeStatusChange(std::string(kDevicePrefix) + std::to_string(id), st);
+        }
+    }
+
+    void onCameraSessionOpened(int cameraId) {
+        std::shared_ptr<ICameraProviderCallback> cb;
+        std::vector<int> ids;
+        {
+            std::lock_guard<std::mutex> l(mMutex);
+            if (mBackCameraIds.count(cameraId) == 0) return;
+            bool wasIdle = mOpenBackCameras.empty();
+            mOpenBackCameras.insert(cameraId);
+            if (mTorchEnabled) {
+                writeBrightnessLocked(0);
+                mTorchEnabled = false;
+                mStrengthLevel = kDefaultLevel;
+            }
+            if (!wasIdle || !mCallback || !hasTorchNode()) return;
+            cb = mCallback;
+            ids.assign(mBackCameraIds.begin(), mBackCameraIds.end());
+        }
+        for (int id : ids) {
+            cb->torchModeStatusChange(std::string(kDevicePrefix) + std::to_string(id),
+                                      TorchModeStatus::NOT_AVAILABLE);
+        }
+    }
+
+    void onCameraSessionClosed(int cameraId) {
+        std::shared_ptr<ICameraProviderCallback> cb;
+        std::vector<int> ids;
+        {
+            std::lock_guard<std::mutex> l(mMutex);
+            if (mBackCameraIds.count(cameraId) == 0) return;
+            mOpenBackCameras.erase(cameraId);
+            if (!mOpenBackCameras.empty()) return;
+            writeBrightnessLocked(0);
+            mTorchEnabled = false;
+            mStrengthLevel = kDefaultLevel;
+            if (!mCallback || !hasTorchNode()) return;
+            cb = mCallback;
+            ids.assign(mBackCameraIds.begin(), mBackCameraIds.end());
+        }
+        for (int id : ids) {
+            cb->torchModeStatusChange(std::string(kDevicePrefix) + std::to_string(id),
+                                      TorchModeStatus::AVAILABLE_OFF);
+        }
+    }
+
+    Status setTorchMode(int cameraId, bool enabled) {
+        return setTorchInternal(cameraId, enabled, kDefaultLevel);
+    }
+
+    Status turnOnWithStrength(int cameraId, int32_t level) {
+        if (level < 1 || level > kMaxLevel) {
+            return Status::ILLEGAL_ARGUMENT;
+        }
+        return setTorchInternal(cameraId, true, level);
+    }
+
+    Status getStrengthLevel(int cameraId, int32_t* outLevel) const {
+        std::lock_guard<std::mutex> l(mMutex);
+        if (mBackCameraIds.count(cameraId) == 0 || !hasTorchNode()) {
+            return Status::OPERATION_NOT_SUPPORTED;
+        }
+        *outLevel = mTorchEnabled ? mStrengthLevel : kDefaultLevel;
+        return Status::OK;
+    }
+
+private:
+    static constexpr const char* kBrightnessPath = "/sys/class/leds/white:flash/brightness";
+    static constexpr const char* kMaxBrightnessPath = "/sys/class/leds/white:flash/max_brightness";
+
+    static bool hasTorchNode() {
+        return ::access(kBrightnessPath, R_OK | W_OK) == 0;
+    }
+
+    static int readMaxBrightness() {
+        std::string raw;
+        if (android::base::ReadFileToString(kMaxBrightnessPath, &raw)) {
+            int val = std::atoi(android::base::Trim(raw).c_str());
+            if (val > 0) return val;
+        }
+        return 255;
+    }
+
+    bool writeBrightnessLocked(int value) {
+        return android::base::WriteStringToFile(std::to_string(value), kBrightnessPath);
+    }
+
+    Status setTorchInternal(int cameraId, bool enabled, int32_t level) {
+        std::shared_ptr<ICameraProviderCallback> cb;
+        std::vector<int> ids;
+        TorchModeStatus st = TorchModeStatus::AVAILABLE_OFF;
+        {
+            std::lock_guard<std::mutex> l(mMutex);
+            if (mBackCameraIds.count(cameraId) == 0 || !hasTorchNode()) {
+                return Status::OPERATION_NOT_SUPPORTED;
+            }
+            if (!mOpenBackCameras.empty()) {
+                return Status::CAMERA_IN_USE;
+            }
+            int targetHw = 0;
+            if (enabled) {
+                int maxHw = readMaxBrightness();
+                targetHw = std::max(1, (maxHw * level) / kMaxLevel);
+            }
+            if (!writeBrightnessLocked(targetHw)) {
+                ALOGE("Failed to write %d to %s", targetHw, kBrightnessPath);
+                return Status::INTERNAL_ERROR;
+            }
+            mTorchEnabled = enabled;
+            mStrengthLevel = enabled ? level : kDefaultLevel;
+            st = enabled ? TorchModeStatus::AVAILABLE_ON : TorchModeStatus::AVAILABLE_OFF;
+            cb = mCallback;
+            ids.assign(mBackCameraIds.begin(), mBackCameraIds.end());
+        }
+        if (cb) {
+            for (int id : ids) {
+                cb->torchModeStatusChange(std::string(kDevicePrefix) + std::to_string(id), st);
+            }
+        }
+        return Status::OK;
+    }
+
+    mutable std::mutex mMutex;
+    std::set<int> mBackCameraIds;
+    std::set<int> mOpenBackCameras;
+    std::shared_ptr<ICameraProviderCallback> mCallback;
+    bool mTorchEnabled = false;
+    int32_t mStrengthLevel = kDefaultLevel;
+};
+
 class LibcameraDevice : public BnCameraDevice {
 public:
-    LibcameraDevice(camera_module_t* module, int cameraId)
-        : mModule(module), mCameraId(cameraId), mIdStr(std::to_string(cameraId)) {}
+    LibcameraDevice(camera_module_t* module, int cameraId,
+                    std::shared_ptr<TorchController> torch)
+        : mModule(module),
+          mCameraId(cameraId),
+          mIdStr(std::to_string(cameraId)),
+          mTorch(std::move(torch)) {}
 
     void setSelf(std::shared_ptr<LibcameraDevice> self) { mSelf = self; }
 
     void onSessionClosed(LibcameraDeviceSession* sess) {
-        std::lock_guard<std::mutex> l(mLock);
-        auto cur = mActiveSession.lock();
-        if (cur.get() == sess) {
-            mActiveSession.reset();
+        bool notifyTorch = false;
+        {
+            std::lock_guard<std::mutex> l(mLock);
+            auto cur = mActiveSession.lock();
+            if (cur.get() == sess) {
+                mActiveSession.reset();
+                notifyTorch = true;
+            }
+        }
+        if (notifyTorch && mTorch) {
+            mTorch->onCameraSessionClosed(mCameraId);
         }
     }
 
@@ -365,6 +543,9 @@ public:
         }
 
         mActiveSession = session;
+        if (mTorch) {
+            mTorch->onCameraSessionOpened(mCameraId);
+        }
         *out = session;
         return ScopedAStatus::ok();
     }
@@ -374,16 +555,20 @@ public:
         return statusError(Status::OPERATION_NOT_SUPPORTED);
     }
 
-    ScopedAStatus setTorchMode(bool) override {
-        return statusError(Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus setTorchMode(bool enabled) override {
+        if (!mTorch) return statusError(Status::OPERATION_NOT_SUPPORTED);
+        return statusError(mTorch->setTorchMode(mCameraId, enabled));
     }
 
-    ScopedAStatus turnOnTorchWithStrengthLevel(int32_t) override {
-        return statusError(Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus turnOnTorchWithStrengthLevel(int32_t torchStrength) override {
+        if (!mTorch) return statusError(Status::OPERATION_NOT_SUPPORTED);
+        return statusError(mTorch->turnOnWithStrength(mCameraId, torchStrength));
     }
 
-    ScopedAStatus getTorchStrengthLevel(int32_t*) override {
-        return statusError(Status::OPERATION_NOT_SUPPORTED);
+    ScopedAStatus getTorchStrengthLevel(int32_t* strength) override {
+        if (!strength) return statusError(Status::ILLEGAL_ARGUMENT);
+        if (!mTorch) return statusError(Status::OPERATION_NOT_SUPPORTED);
+        return statusError(mTorch->getStrengthLevel(mCameraId, strength));
     }
 
     ScopedAStatus constructDefaultRequestSettings(RequestTemplate type,
@@ -452,6 +637,7 @@ private:
     std::weak_ptr<LibcameraDevice> mSelf;
     std::mutex mLock;
     std::weak_ptr<LibcameraDeviceSession> mActiveSession;
+    std::shared_ptr<TorchController> mTorch;
 };
 
 void LibcameraDeviceSession::closeInternal() {
@@ -808,8 +994,13 @@ public:
         }
         int count = mModule->get_number_of_cameras();
         ALOGI("libcamera reported %d internal camera(s)", count);
+        mTorch = std::make_shared<TorchController>();
         for (int i = 0; i < count; ++i) {
-            auto dev = ndk::SharedRefBase::make<LibcameraDevice>(mModule, i);
+            camera_info info{};
+            if (mModule->get_camera_info(i, &info) == 0 && info.facing == CAMERA_FACING_BACK) {
+                mTorch->registerBackCamera(i);
+            }
+            auto dev = ndk::SharedRefBase::make<LibcameraDevice>(mModule, i, mTorch);
             dev->setSelf(dev);
             mDevices[i] = dev;
         }
@@ -820,8 +1011,13 @@ public:
 
     ScopedAStatus setCallback(const std::shared_ptr<ICameraProviderCallback>& callback) override {
         if (!callback) return statusError(Status::ILLEGAL_ARGUMENT);
-        std::lock_guard<std::mutex> l(mCbLock);
-        mCallback = callback;
+        {
+            std::lock_guard<std::mutex> l(mCbLock);
+            mCallback = callback;
+        }
+        if (mTorch) {
+            mTorch->setProviderCallback(callback);
+        }
         return ScopedAStatus::ok();
     }
 
@@ -896,6 +1092,7 @@ private:
     std::map<int, std::shared_ptr<LibcameraDevice>> mDevices;
     std::mutex mCbLock;
     std::shared_ptr<ICameraProviderCallback> mCallback;
+    std::shared_ptr<TorchController> mTorch;
 };
 
 int countV4lSubdevs() {
